@@ -2,14 +2,17 @@
 
 カメラは rpicam-vid を 1 本だけ開きっぱなしにして、ピースの認識・撮影・靴箱判定のすべてに同じ映像を使う。
 カメラを開き直さないので、撮影中も靴箱判定中も映像は止まらない。
-映像の表示は rpicam-vid の DRM プレビュー（GPU）に任せ、Python は映像のまわりの余白に
-状態（上）・日時（下）・カウントダウン（左）を描くだけ。
+ふだんの画面は pi_eyes.py と同じまばたきする目で、ピースが写っている間だけカメラ映像に切り替える。
+映像のまわりの余白には、状態（上）・日時（下）・カウントダウン（左）を描く。
+rpicam-vid の DRM プレビューは画面のいちばん上に重なって目を隠してしまうので使わず、Python が /dev/fb0 に描く。
 MediaPipe 1.x は Pi Zero 2 W の CPU（AES 命令なし）で落ちるので、Python 3.12 + mediapipe 0.10.18 で動かす。
 """
 
+import contextlib
 import fcntl
 import functools
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -25,7 +28,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-# 撮影・靴箱判定・プレビュー・認識のすべてに使う映像。
+import pi_eyes  # 同じフォルダの pi_eyes.py（目の絵とまばたきの間隔）
+
+# 撮影・靴箱判定・表示・認識のすべてに使う映像。
 # ディスプレイ（1024×600）は画素が少し横長なので、1280×748 で見た目がちょうど 16:9 になる。
 # rpicam-vid は幅が 64 の倍数でないと 1 行ごとに詰め物を入れて出力するので、幅は 1280 にする
 CAPTURE_W, CAPTURE_H = 1280, 748
@@ -37,24 +42,28 @@ CROP_H = CAPTURE_H * SENSOR_W / (CAPTURE_W * SENSOR_H)  # 4:3 全体のうち使
 CROP_Y = 1 - CROP_H
 WIDTH, HEIGHT = 320, 188  # 認識に使う解像度。小さいほど速い（YUV420 なので偶数）
 IDLE_INTERVAL = 1.0  # 手が写っていないときの推論間隔（秒）
-COUNTDOWN_SECONDS = 3
+COUNTDOWN_SECONDS = 2
+CAMERA_LINGER = 2  # ピースが写らなくなってから目に戻すまで（秒）。認識が一瞬途切れても映像がちらつかないように
 MODEL = Path(__file__).parent / "models" / "hand_landmarker.task"
 # 撮った写真は保存せず、出席 Bot（lab-attendance/bot.py）の POST /photo に送って Slack に投稿してもらう
 PHOTO_URL = os.environ.get("PHOTO_URL", "http://127.0.0.1:8080/photo")
 PHOTO_QUALITY = 90
 
 # 靴箱判定（shoebox-judge）。マス設定と基準画像は SHOEBOX_DIR の config.json / empty.png をそのまま読む。
-# 動いている間は CAMERA_LOCK を握り続けるので、shoebox-judge の watch は自分では撮らずに休む
+# 動いている間は CAMERA_LOCK を握り続けるので、shoebox-judge の watch は自分では撮らずに休む。
+# ただし shoebox-judge の snapshot などが CAMERA_REQUEST を置いたら、映像を止めてカメラを譲る（shoebox.py と同じパス）
 SHOEBOX_DIR = Path(os.environ.get("SHOEBOX_DIR", Path.home() / "shoebox"))
 SHOEBOX_URL = os.environ.get("SHOEBOX_URL", "http://127.0.0.1:8080/events")  # 空にすると送らない
 SHOEBOX_INTERVAL = 60  # 判定の間隔（秒）
 SHOEBOX_WAIT = 30  # 手が写っている（人が前にいる）間は判定を待つ。これより長く続いたらその回は飛ばす（秒）
 CAMERA_LOCK = "/tmp/pi-camera.lock"
+CAMERA_REQUEST = "/tmp/pi-camera.request"
+REQUEST_TIMEOUT = 30  # 依頼がこれより長く残っていたら、依頼した側が落ちたとみなして消す（秒）
 
 SCREEN_W, SCREEN_H = (int(v) for v in Path("/sys/class/graphics/fb0/virtual_size").read_text().split(","))
-# 映像は真ん中に置き、上下左右の余白に文字を描く
-PREVIEW_H = SCREEN_H * 5 // 6
-PREVIEW_W = PREVIEW_H * CAPTURE_W // CAPTURE_H
+# 映像は真ん中に置き、上下左右の余白に文字を描く（YUV420 のまま縮めるので幅も高さも偶数）
+PREVIEW_H = SCREEN_H * 5 // 6 // 2 * 2
+PREVIEW_W = PREVIEW_H * CAPTURE_W // CAPTURE_H // 2 * 2
 PREVIEW_X, PREVIEW_Y = (SCREEN_W - PREVIEW_W) // 2, (SCREEN_H - PREVIEW_H) // 2
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ACCENT = (255, 0, 81)  # #ff0051（RGB）
@@ -93,27 +102,30 @@ def is_peace(hand):
 
 
 class Camera:
-    """rpicam-vid でプレビューを出しつつ、YUV420 の stdout を別スレッドで読み続けて最新の1枚だけ持つ。"""
+    """rpicam-vid の YUV420 の stdout を別スレッドで読み続けて最新の1枚だけ持つ。"""
 
-    def __init__(self, preview=True):
+    def __init__(self):
         self.lock = open(CAMERA_LOCK, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)  # shoebox-judge の watch が撮影中なら、終わるまで待つ
         self.latest = None
+        self._start()
+
+    def _start(self):
         self.process = subprocess.Popen(
             ["rpicam-vid", "-t", "0", "--width", str(CAPTURE_W), "--height", str(CAPTURE_H),
              "--framerate", str(FRAMERATE), "--codec", "yuv420",
              "--mode", SENSOR_MODE, "--roi", f"0,{CROP_Y:.6f},1,{CROP_H:.6f}",
              "--hflip",  # 鏡のように左右反転
-             *(["-p", f"{PREVIEW_X},{PREVIEW_Y},{PREVIEW_W},{PREVIEW_H}"] if preview else ["-n"]),
-             "-o", "-"],
+             "-n", "-o", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, args=(self.process,), daemon=True)
+        self.reader.start()
 
-    def _read(self):
+    def _read(self, process):
         # 変換は使うフレームだけにしたいので、ここでは生のバイト列を持つだけ
         size = CAPTURE_W * CAPTURE_H * 3 // 2
-        while (data := self.process.stdout.read(size)) and len(data) == size:
+        while (data := process.stdout.read(size)) and len(data) == size:
             self.latest = data
 
     def snapshot(self):
@@ -121,25 +133,30 @@ class Camera:
         return self.latest
 
     def read(self):
-        """認識用に縮小した RGB を返す（プレビューと同じく左右反転したまま）。"""
+        """認識用に縮小した RGB を返す（画面と同じく左右反転したまま）。"""
         data = self.latest
         if data is None:
             return None
+        return self.shrink(data, WIDTH, HEIGHT)
+
+    @staticmethod
+    def shrink(data, width, height):
+        """snapshot の1枚を width×height の RGB に縮める（width・height は偶数）。"""
         # 全体を RGB にしてから縮めると重いので、Y・U・V の面ごとに縮めてから変換する
         yuv = np.frombuffer(data, np.uint8)
         y_size, uv_size = CAPTURE_W * CAPTURE_H, CAPTURE_W * CAPTURE_H // 4
         planes = (
-            (yuv[:y_size].reshape(CAPTURE_H, CAPTURE_W), (WIDTH, HEIGHT)),
-            (yuv[y_size:y_size + uv_size].reshape(CAPTURE_H // 2, CAPTURE_W // 2), (WIDTH // 2, HEIGHT // 2)),
-            (yuv[y_size + uv_size:].reshape(CAPTURE_H // 2, CAPTURE_W // 2), (WIDTH // 2, HEIGHT // 2)),
+            (yuv[:y_size].reshape(CAPTURE_H, CAPTURE_W), (width, height)),
+            (yuv[y_size:y_size + uv_size].reshape(CAPTURE_H // 2, CAPTURE_W // 2), (width // 2, height // 2)),
+            (yuv[y_size + uv_size:].reshape(CAPTURE_H // 2, CAPTURE_W // 2), (width // 2, height // 2)),
         )
         small = np.concatenate([cv2.resize(plane, size, interpolation=cv2.INTER_AREA).ravel()
                                 for plane, size in planes])
-        return cv2.cvtColor(small.reshape(HEIGHT * 3 // 2, WIDTH), cv2.COLOR_YUV2RGB_I420)
+        return cv2.cvtColor(small.reshape(height * 3 // 2, width), cv2.COLOR_YUV2RGB_I420)
 
     @staticmethod
     def to_bgr(data):
-        """snapshot の1枚を、撮影サイズの BGR にする。プレビュー用の左右反転は戻す。"""
+        """snapshot の1枚を、撮影サイズの BGR にする。画面用の左右反転は戻す。"""
         yuv = np.frombuffer(data, np.uint8).reshape(CAPTURE_H * 3 // 2, CAPTURE_W)
         return cv2.flip(cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420), 1)
 
@@ -151,6 +168,54 @@ class Camera:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        self.reader.join(timeout=3)
+        self.latest = None  # 止まる前の古い1枚で認識・撮影・靴箱判定をしないように
+
+    @staticmethod
+    def requested():
+        return os.path.exists(CAMERA_REQUEST)
+
+    def hand_over(self, stop_event):
+        """映像を止めてカメラを譲り、相手が撮り終えてロックを外したら再開する。"""
+        print("camera: handing over", flush=True)
+        self.stop()
+        fcntl.flock(self.lock, fcntl.LOCK_UN)
+        give_up_at = time.monotonic() + REQUEST_TIMEOUT
+        # 相手はロックを握ってから依頼を消すので、依頼が消えるまではロックを取りに行かない
+        while not stop_event.wait(0.1):
+            if self.requested():
+                if time.monotonic() < give_up_at:
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(CAMERA_REQUEST)
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            self._start()
+            print("camera: resumed", flush=True)
+            return
+
+
+class HandOver:
+    """CAMERA_REQUEST が置かれたら（shoebox-judge の snapshot など）、カメラを譲る。
+    ピースのカウントダウン中は撮り終えるまで待つ（依頼した側は CAMERA_LOCK_TIMEOUT まで待ってくれる）。"""
+
+    def __init__(self, camera, recognition):
+        self.camera = camera
+        self.recognition = recognition
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop_event.wait(0.2):
+            if self.camera.requested() and self.recognition.countdown_started is None:
+                self.camera.hand_over(self.stop_event)
+
+    def stop(self):
+        self.stop_event.set()
+        self.thread.join(timeout=5)
 
 
 def make_photo(data):
@@ -167,6 +232,7 @@ class Recognition:
         self.landmarker = landmarker
         self.mp = mp
         self.hand_count = 0
+        self.peace_at = float("-inf")  # 最後にピースが写った時刻
         self.countdown_started = None
         self.armed = True
         self.notice = None
@@ -195,7 +261,8 @@ class Recognition:
                 print(f"recognition: {runs / 10:.1f}/s, {1000 * busy / max(runs, 1):.0f}ms each", flush=True)
                 runs, busy, report_at = 0, 0.0, now + 10
 
-            if peace_count >= 2:
+            if peace_count:
+                self.peace_at = now
                 if not self.armed:
                     continue
                 if self.countdown_started is None:
@@ -246,6 +313,11 @@ class Recognition:
             return None, max(1, COUNTDOWN_SECONDS - int(elapsed))
         return None, None
 
+    def show_camera(self):
+        """画面をカメラ映像にするか。ピースが写っている間と、撮影して結果を出し終えるまで。"""
+        notice, countdown = self.status()
+        return bool(notice) or countdown is not None or time.monotonic() - self.peace_at < CAMERA_LINGER
+
 
 def fit_to_frame(detector):
     """マス設定と基準画像は shoebox-judge が rpicam-still（4:3 全体、1296×972）で作っているので、
@@ -294,7 +366,7 @@ def load_empty_video():
 
 def set_shoebox_empty():
     """靴箱が空の状態を、映像で撮って SHOEBOX_DIR/empty_video.png に保存する（ピースカメラの判定の基準）。"""
-    camera = Camera(preview=False)
+    camera = Camera()
     try:
         time.sleep(4)  # 自動露出が落ち着くのを待つ
         data = camera.snapshot()
@@ -374,13 +446,40 @@ class Shoebox:
             self.thread.join(timeout=20)
 
 
-def write(fb, image):
+def to_rgb565(image):
+    return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR565)  # fb0 は 16bit（RGB565）
+
+
+def write(fb, data):
     fb.seek(0)
-    fb.write(cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR565).tobytes())  # fb0 は 16bit（RGB565）
+    fb.write(data)
+    fb.flush()
+
+
+class Face:
+    """pi_eyes.py と同じ目を、同じ間隔でまばたきさせる。"""
+
+    def __init__(self):
+        frames = [pi_eyes.render(openness) for openness in pi_eyes.OPENNESS]
+        self.open = frames[0]
+        self.blink = frames[1:] + frames[-2::-1]  # 閉じて、また開く
+        self.sequence, self.started = [], 0.0
+        self.blink_at = time.monotonic() + random.uniform(*pi_eyes.BLINK_INTERVAL)
+
+    def frame(self, now):
+        """今出す画面（RGB565 のバイト列）。"""
+        if now >= self.blink_at:
+            self.sequence, self.started = list(self.blink), now
+            if random.random() < pi_eyes.DOUBLE_BLINK:  # 少し開いてから、もう一度パチパチする
+                self.sequence += [self.open] * round(0.15 / pi_eyes.FRAME_SECONDS) + self.blink
+            self.blink_at = now + len(self.sequence) * pi_eyes.FRAME_SECONDS \
+                + random.uniform(*pi_eyes.BLINK_INTERVAL)
+        index = int((now - self.started) / pi_eyes.FRAME_SECONDS)
+        return self.sequence[index] if index < len(self.sequence) else self.open
 
 
 def draw_screen(notice, countdown, hand_count, clock):
-    """映像のまわりの余白に描く（映像の下になる部分は GPU の映像で隠れる）。"""
+    """映像のまわりの余白に描く（真ん中はあとから映像で上書きする）。"""
     image = Image.new("RGB", (SCREEN_W, SCREEN_H))
     draw = ImageDraw.Draw(image)
     top, bottom = (SCREEN_W // 2, PREVIEW_Y // 2), (SCREEN_W // 2, SCREEN_H - PREVIEW_Y // 2)  # 上下の余白の真ん中
@@ -403,7 +502,7 @@ def main():
     loading = Image.new("RGB", (SCREEN_W, SCREEN_H))
     ImageDraw.Draw(loading).text((SCREEN_W // 2, SCREEN_H // 2), "LOADING...", font=font(SCREEN_H // 10),
                                  fill=WHITE, anchor="mm")
-    write(fb, loading)
+    write(fb, to_rgb565(loading).tobytes())
 
     # mediapipe の読み込みに 30 秒近くかかるので、先に LOADING を出してから読む
     import mediapipe as mp
@@ -420,16 +519,33 @@ def main():
     camera = Camera()
     recognition = Recognition(camera, landmarker, mp)
     shoebox = Shoebox(camera, recognition)
-    shown = None
+    hand_over = HandOver(camera, recognition)
+    face = Face()
+    shown, margin_state, screen = None, None, None
     try:
         while True:
-            # 映像は GPU が描くので、ここは余白の表示が変わったとき（少なくとも毎秒、時計）だけ書き直す
-            state = (*recognition.status(), recognition.hand_count, time.strftime("%Y/%m/%d %H:%M:%S"))
-            if state != shown:
-                write(fb, draw_screen(*state))
-                shown = state
-            time.sleep(0.1)
+            # 画面は、出すもの（目のコマ、カメラの新しい1枚、余白の文字）が変わったときだけ書き直す
+            if recognition.show_camera():
+                state = (*recognition.status(), recognition.hand_count, time.strftime("%Y/%m/%d %H:%M:%S"))
+                if state != margin_state:
+                    screen = to_rgb565(draw_screen(*state))
+                    margin_state = state
+                data = camera.snapshot()
+                current = ("camera", state, id(data))
+                if current != shown:
+                    if data is not None:
+                        video = Camera.shrink(data, PREVIEW_W, PREVIEW_H)
+                        screen[PREVIEW_Y:PREVIEW_Y + PREVIEW_H, PREVIEW_X:PREVIEW_X + PREVIEW_W] = to_rgb565(video)
+                    write(fb, screen.tobytes())
+                    shown = current
+            else:
+                frame = face.frame(time.monotonic())
+                if ("face", id(frame)) != shown:
+                    write(fb, frame)
+                    shown = ("face", id(frame))
+            time.sleep(0.02)
     finally:
+        hand_over.stop()
         shoebox.stop()
         recognition.stop()
         camera.stop()
