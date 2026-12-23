@@ -1,0 +1,21 @@
+# Raspberry Pi の起動時に「見守り」（pi_peace.py）を始める systemd ユーザーサービス
+# 置き場所: ~/.config/systemd/user/pi-peace.service （手順は README.md の「起動時に見守りを始める」）
+# pi-console が起動したときと同じ PID ファイル・ログに書くので、起動後は pi-console から止めたり「目」に切り替えたりできる
+[Unit]
+Description=Peace camera (pi_peace.py)
+# 写真と靴箱判定は出席 Bot に送るので Bot の後に起動する（Bot がなくても動く）
+After=lab-attendance.service
+
+[Service]
+WorkingDirectory=%h/hand-landmarker
+# ログイン画面（getty）が出てから画面を消す。先に消すと、あとから出たログイン画面の文字が目に重なる
+ExecStartPre=/bin/sh -c 'for i in $$(seq 60); do systemctl is-active -q getty@tty1 && break; sleep 1; done; sleep 2'
+ExecStartPre=/usr/bin/sudo -n /usr/bin/sh -c 'export TERM=linux; setterm --cursor off > /dev/tty1; clear > /dev/tty1'
+ExecStart=/bin/sh -c 'exec .venv/bin/python -u pi_peace.py >/tmp/pi-panel-peace.log 2>&1 </dev/null'
+ExecStartPost=/bin/sh -c 'echo $$MAINPID > /tmp/pi-panel-peace.pid'
+# 落ちたら 10 秒後にやり直す。pi-console で止めたとき（SIGTERM で正常終了）はやり直さない
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -53,6 +53,7 @@ const POWER_COMMANDS = {
 };
 
 // Pi につないだディスプレイに描くアプリ。止めるときのために PID をファイルに残す
+// 見守りは Pi の起動時にも pi-peace.service（peace-camera/pi-peace.service）が同じ PID ファイルで始める
 const PEACE_PID = "/tmp/pi-panel-peace.pid";
 const running = (pidFile) =>
   `[ -f ${pidFile} ] && kill -0 $(cat ${pidFile}) 2>/dev/null`;

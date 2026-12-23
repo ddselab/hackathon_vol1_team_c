@@ -29,12 +29,30 @@ rpicam-vid（1280×748、15fps、開きっぱなし、プレビューなし）
 | --- | --- |
 | `~/hand-landmarker/pi_peace.py` | このフォルダの `pi_peace.py` |
 | `~/hand-landmarker/pi_eyes.py` | このフォルダの `pi_eyes.py`（pi-console の「目」。`pi_peace.py` も目の絵に使う） |
+| `~/.config/systemd/user/pi-peace.service` | このフォルダの `pi-peace.service`（起動時に見守りを始める） |
 | `~/hand-landmarker/models/hand_landmarker.task` | MediaPipe のモデル（リポジトリには入れていない） |
 | `~/hand-landmarker/.venv/` | Python 3.12 + mediapipe 0.10.18 + opencv-contrib-python + Pillow |
 | `~/shoebox/` | `shoebox-judge`（`main.py`・`shoebox.py`・`config.json`・`empty.png`）。靴箱判定に使う |
 | `~/shoebox/empty_video.png` | 靴箱が空の状態を映像で撮った基準画像（下の「靴箱判定の基準画像」） |
 
 ログは `/tmp/pi-panel-peace.log`（`shoebox:` で始まる行が靴箱判定）。
+
+## 起動時に見守りを始める
+
+Pi の電源を入れると、`pi-peace.service`（systemd のユーザーサービス）が見守りを始める。
+ログイン画面が出るのを待ってから画面を消して起動するので、目が出るまで電源を入れてから 1〜2 分かかる。
+pi-console で起動したときと同じ PID ファイル（`/tmp/pi-panel-peace.pid`）とログに書くので、
+起動したあとは pi-console の「見守り」が点き、「デフォルト」「目」で止めたり切り替えたりできる。
+pi-console で止めたときは、次に Pi を起動するまで勝手に始まらない（落ちたときだけ 10 秒後にやり直す）。
+
+登録は最初の 1 回だけ（出席 Bot・靴箱判定と同じユーザーサービスなので `sudo` はいらない）。
+
+```sh
+scp peace-camera/pi-peace.service raspi@ddse:.config/systemd/user/
+ssh raspi@ddse 'systemctl --user daemon-reload && systemctl --user enable pi-peace'
+```
+
+自動で始めないようにするには `ssh raspi@ddse 'systemctl --user disable pi-peace'`。
 
 ## 靴箱判定の基準画像
 
