@@ -39,6 +39,8 @@
 | `PHOTO_CHANNEL` | | 写真の投稿先チャンネル ID（`C0123ABCD` のような形）。チャンネル名を右クリック → 「チャンネル詳細を表示」の一番下にある |
 | `CANVAS_ID` | | 設定すると、登録が変わったときにキャンバスも更新する |
 | `CANVAS_LANG` | | キャンバスの言語。`ja`（既定）か `ko` |
+| `APP_HOME_URL` | | キャンバスの下に出す「App Home を開く」リンク（例: `slack://app?team=T0ANVH4SRHS&id=<アプリ ID A…>&tab=home`）。省略するとリンクを出さない |
+| `ATTENDANCE_VIEWERS` | | 出席一覧ボタンを見せる人の Slack ユーザー ID をカンマ区切りで（例: `U0123ABCD,U0456EFGH`）。槇原先生の ID もここに入れる。未設定なら誰にも出ない |
 | `EVENT_PORT` | | HTTP サーバーのポート。既定は `8080` |
 
 トークンはコードに書かず、コミットもしないこと。
@@ -78,7 +80,7 @@ Slack のサイドバーで「出席」アプリを開き、**ホーム** タブ
 [pi-zero-playground](https://github.com/k4nkan/pi-zero-playground) と同じ Raspberry Pi（Pi Zero 2 W、Raspberry Pi OS Lite 64bit、GUI なし）で動かす前提で書いている。
 Bot は Socket Mode で Slack に自分から接続するので、ルーターのポート開放や固定 IP はいらない。Wi-Fi（2.4GHz）でインターネットにつながっていれば動く。
 
-以下の `$PI` は自分の Pi の `ユーザー名@ホスト名` に置き換える（例: `pi@raspberrypi.local`）。
+以下の `$PI` は自分の Pi の `ユーザー名@ホスト名` に置き換える（例: `raspi@ddse.taile6c31a.ts.net`）。
 
 ### 1. SSH でつながるようにする（最初の 1 回）
 
@@ -93,7 +95,7 @@ ssh "$PI" 'echo OK'              # パスワードを聞かれずに OK と出�
 
 ```powershell
 # Windows の PowerShell（ssh-copy-id がないので代わりにこう書く）
-$PI = "pi@raspberrypi.local"
+$PI = "raspi@ddse.taile6c31a.ts.net"
 ssh-keygen -t ed25519
 Get-Content "$env:USERPROFILE\.ssh\id_ed25519.pub" | ssh $PI "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
 ssh $PI "echo OK"
