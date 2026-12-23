@@ -262,7 +262,8 @@ class Recognition:
                 runs, busy, report_at = 0, 0.0, now + 10
 
             if peace_count:
-                self.peace_at = now
+                self.peace_at = now  # 片手のピースでも映像に切り替えて、両手がそろうのを待つ
+            if peace_count >= 2:
                 if not self.armed:
                     continue
                 if self.countdown_started is None:
